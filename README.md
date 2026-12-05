@@ -1,83 +1,65 @@
-JSVNEWS
-=======
+# jsvnews: Entity-Level Sentiment Tracking Across News Outlets
 
-[![PEP8](https://img.shields.io/badge/code%20style-pep8-orange.svg)](https://www.python.org/dev/peps/pep-0008/)
-[![Maintenance](https://img.shields.io/badge/Maintained%3F-yes-green.svg)]()
-[![GitHub contributors](https://img.shields.io/github/contributors/Naereen/StrapDown.js.svg)]()
-![Python](https://img.shields.io/badge/python-3.7-blue.svg)
-[![saythanks](https://img.shields.io/badge/Lab-Whatever%20Group-ff69b4.svg)](https://www.computchem.org/)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg?style=flat-square)](http://makeapullrequest.com)
+A daily pipeline that crawls international news outlets, finds the people, organizations and countries each article mentions, and scores how the article portrays each one (negative / neutral / positive). Scores are aggregated per outlet per day, so you can compare how different outlets cover the same entity over time.
 
+**Status:** archived research prototype (2021). It ran as a daily cron job on a single machine. Paths and credentials are configured for that machine, so expect setup work to run it elsewhere. A rebuilt version is live at [news_bias_analyzer_v2](https://jsvan.github.io/news_bias_analyzer_v2/#/entities).
 
-Hello World
-===========
-prepping for pip
-----------------
-Download git \
-`python -m pip install -e ./path/to/jsvnews`\
-Dataset comes separately, I'll email you or something
+![Net sentiment toward Trump over time, by outlet](./jsvnews/src/viz_biz/images/trump_overtime.png)
 
-my todo's
----------
-1) Create statistical tests for detecting narrative shifts (ie an event occurred or editorial shift)
-2) Create tests for comparing narrative similarity between different newspapers (allowing us to confirm similarly positioned newspapers, ie, WashPost resembles NYT more than foxnews or oann)
-3) Create new dataset for updated model. The sentiment model so far assigns every named entity in a sentence an independent and one dimensional [neg, neu, pos] rating.
-I would prefer a dataset made by mechanical turk for a two dimensional sentiment rating -> dimension one is "Are things going bad/neu/well for named entity", and dimension two 
-is "Does named entity deserve our scorn, neutral, sympathy from this info."  This would mean we could analyze sentences such as "Evil Germany invades and occupies our allies the French."
-as Germany -> [scorn, doing well] and France as [sympathy, doing bad].
-4) User studies. How does our system correlate with what humans believe? a) Make app which pings our system to process news articles, then appends analysis on the end and asks for their agreement (Do you agree this article made Germany look evil?)
+## How it works
 
+### Daily scoring pipeline (`jsvnews/run.py`)
 
-the pipeline
-------------
-1) scrape all articles from `utilities/rssfeeds.txt` 
-2) clean html off with readability-lxml library
-3) use spacy to detect named entities
-4) combine similar named entities within article (Trump -> Donald Trump)
-5) lookup named entity to find fully disambiguated name (Donald Trump -> Donald J. Trump), using a local cache of previous named entities, or wikipedia ping on cache miss
-6) save article with disambiguated named entities in sqlite db
-7) Split articles by sentences, cover up named entities with BERT [MASK] token. 
-8) Run articles through BERT model, every [MASK] token receives a sentiment score.
-9) Save a matrix for every publisher on that day's topic-sentiment counts
+1. **Crawl.** Pull new articles from the RSS feeds in [`src/rssfeeds.txt`](jsvnews/src/rssfeeds.txt), which span US, European, Russian and Chinese outlets across the political spectrum.
+2. **Clean.** Strip HTML with `readability-lxml`, normalize punctuation, and drop junk lines such as ads, captions and boilerplate.
+3. **Detect entities.** Run spaCy (`en_core_web_sm`) named-entity recognition.
+4. **Resolve entities.** Merge mentions within an article ("Trump" → "Donald Trump"), then map each one to a canonical name using a local cache, with a Wikipedia lookup on a cache miss ([`src/tools/resolve_NE.py`](jsvnews/src/tools/resolve_NE.py)).
+5. **Store.** Save articles with metadata and resolved entities to SQLite ([`database/`](jsvnews/database)).
+6. **Mask.** Split articles into sentences and replace every entity with BERT's `[MASK]` token, so the model judges how a sentence frames an entity rather than any prior attached to the name.
+7. **Score.** A fine-tuned [BERT-E2E-ABSA](https://github.com/lixin4ever/BERT-E2E-ABSA) sequence-tagging model labels each `[MASK]` as negative, neutral or positive.
+8. **Aggregate.** Write a sparse matrix per outlet per day of entity → [neg, neu, pos] counts ([`src/results2matrix.py`](jsvnews/src/results2matrix.py), [`src/tools/sparse_matrix.py`](jsvnews/src/tools/sparse_matrix.py)).
 
-other scripts
--------------
-run \
-`import jsvnews.src.viz_biz.sentchart_topic as sct` \
-`sct.run("Trump")` \
-to view a matplotlib graph of sentiments related to Trump over the past 6 months. \
-Sorry not sorry about bad namings.
+### Weekly retraining loop
 
+Annotations come from [CommonSents](https://github.com/jsvan/CommonSents), a browser extension for labeling entity sentiment directly on news pages. Labeled examples arrive by email. Once a week the pipeline fetches them, builds train/dev/test splits with entities masked the same way as at inference ([`src/emailscripts/`](jsvnews/src/emailscripts)), and retrains the model.
 
-pretty pictures
----------------
-Clustering of newspapers \
-![Cluster of newspapers](./jsvnews/src/viz_biz/images/newspaper_cluster.png) \
-Comparing sentiments of Trump \
-![Sentiment comparissons of Trump](./jsvnews/src/viz_biz/images/Newspapers_and_Trump.jpeg) \
-Net sentiment scores of Trump over the past 6 months (each point avg over past week scores) \
-![Sentiment scores for Trump over time](./jsvnews/src/viz_biz/images/trump_overtime.png)
+## Data and model
 
-![image](https://user-images.githubusercontent.com/9337973/179077056-6311b9dd-4b2a-4e03-8152-f04824a7c13a.png)
+- ~3,000 hand-labeled entity mentions from news articles across countries and outlets (39% negative, 28% neutral, 33% positive)
+- The trained model was used to pseudo-label further articles, with errors corrected by hand
+- A model trained only on pseudo-labeled data reached 70% accuracy on the held-out gold set (majority-class baseline: 39%). Most errors were on genuinely ambiguous cases.
 
+The labeled dataset isn't included in this repo.
 
-Repo Architecture 
-=================
+## Analysis
 
-- **utilities**: 
-- **jsvnews**: 
+- **Sentiment over time** for any entity, by outlet ([`src/viz_biz/sentchart_topic.py`](jsvnews/src/viz_biz/sentchart_topic.py), with time-series helpers in [`src/data_getter.py`](jsvnews/src/data_getter.py))
+- **Outlet clustering** of the aggregated matrices with PCA, t-SNE, k-means and self-organizing maps ([`src/viz_biz/`](jsvnews/src/viz_biz))
+- **Single-article mode:** [`run_one_article.py`](jsvnews/run_one_article.py) runs the full pipeline on one URL
 
+![Outlet clustering](./jsvnews/src/viz_biz/images/newspaper_cluster.png)
 
-Software Architecture
-=====================
+## Usage
 
-Describe the tools utilized. 
+```bash
+python -m pip install -e .
+python -m spacy download en_core_web_sm
+python jsvnews/run.py          # full pipeline; see jsvnews/cron/runcron.sh for the daily job
+```
 
-Genesis
-=======
+Then, to plot sentiment toward an entity:
 
-Why it was created
+```python
+import jsvnews.src.viz_biz.sentchart_topic as sct
+sct.run("Trump")
+```
 
-- Lead Developer [Julian Vaneck]()
+## Limitations and next steps
 
-* * * * *
+- Sentiment is one-dimensional. A planned extension separates two dimensions: whether things are going well or badly for the entity, and whether the text invites sympathy or scorn toward it. ("Germany invades France" is good fortune but scorn for Germany, bad fortune but sympathy for France.)
+- Outlet differences mix tone with coverage volume. These aren't separated yet.
+- Statistical tests for detecting narrative shifts are sketched in [`src/statistical_tests/`](jsvnews/src/statistical_tests) but not implemented.
+
+## Credits
+
+Sentiment model: [BERT-E2E-ABSA](https://github.com/lixin4ever/BERT-E2E-ABSA) (Li et al., 2019, "Exploiting BERT for End-to-End Aspect-based Sentiment Analysis"), included under `jsvnews/lib/ABSA_BERT_MODEL` with its original license.
